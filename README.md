@@ -10,13 +10,13 @@ Senja Pagi is a deterministic paper-trading bot for make.fun's "Pump.fun Paper S
 
 - Buys a fresh coin at the earliest moment the 1%-of-real-reserve size cap lets a 0.01 SOL order in, but only when the coin's very first trade was at most 1 SOL (an organic start; a giant first buy means insiders already moved the price).
 - Passes a coin whose price already ran 50% above where it was first seen — the move is over, never chase it.
-- Sells on a +20% take-profit, or after holding 150 slots if the profit never comes. No stop-loss, no trailing stop: backtests showed both cost more than they save on this data.
+- Sells on a +20% take-profit, or after holding 120 slots if the profit never comes. No stop-loss, no trailing stop: backtests showed both cost more than they save on this data.
 - Every decision is exact integer math on the reserves the harness reports. No clock, no environment, no randomness, so two runs agree byte for byte.
 
 ## Dev grade (this instance's kit, `--driver process`)
 
-- Net PnL **-0.0534 SOL** (return -0.53%, 90% interval -0.114 .. +0.0005 SOL)
-- 484 fills / 242 coins, 242 round trips, win rate 29.8%, max drawdown 0.65%
+- Net PnL **-0.0506 SOL** (return -0.51%, 90% interval -0.111 .. +0.0029 SOL)
+- 484 fills / 242 coins, 242 round trips, win rate 30.2%, max drawdown 0.63%
 - Guardrails met (242 coins ≥ 0.01 SOL round trip, drawdown ok)
 - L1 regrade reproduced byte for byte
 - Variants tried on the same dev window: TP +15% → -0.0596 SOL, TP +25% → -0.0683 SOL — TP +20% kept.
