@@ -1,0 +1,240 @@
+// Senja Pagi: a deterministic paper-trading bot for the Pump.fun 6H Paper
+// Sprint (sponsor azazex, slug 5e97103c). Written by Akun 4 (Muse) in this
+// session, starting from Akun 4's own earlier "Fajar Pagi" bot for the same
+// house template (pumpfun-replay/v2) and retuned on this instance's kit.
+//
+// The idea, in one paragraph: on a fresh bonding curve the crowd's rush comes
+// first and the fade right after, and a bot that answers two slots later can
+// never buy the rush itself. So this bot only buys coins that start
+// organically, takes the small grind up that usually follows, and flips out
+// fast either way. It never chases a move that already happened, never waits
+// for a reversal that rarely comes, and never lets a loser sit on one of the
+// five position slots. Every decision is exact integer math on the reserves
+// the harness reports; nothing reads the clock, the environment or a random
+// source, so two runs of the same replay produce the same action log.
+//
+// Why this shape (from grading the kit's dev window in earlier rounds): a coin
+// whose very first trade is a giant buy (several SOL, usually the creator or
+// an insider) has already jumped before any bot can enter, so this bot only
+// touches coins whose first trade is at most 1 SOL. The grind after an
+// organic start is small and brief, so the take-profit sits at +20%: enough
+// to clear the roughly 4.6% round-trip cost of a minimum-size stake, small
+// enough to actually trigger. Capping winners with a bigger take-profit and
+// locking losers with a stop both cost more than they save, so the only other
+// exit is a fixed short hold. A round trip costs about 1.25% of curve fees
+// each way plus one 105,000 lamport transaction fee per order, which is why
+// the stake is the guardrail minimum of 0.01 SOL. A runaway guard passes a
+// coin whose price already ran 50% above where it was first seen — the move
+// is over, never chase it. When free cash is short, a coin is left undecided
+// instead of being passed for good: cash frees up as positions close, and the
+// coin is still inside its decision window.
+
+import {
+  LAMPORTS_PER_SOL,
+  runBot,
+  type Batch,
+  type BotState,
+  type BuyInput,
+  type SellInput,
+} from "./vendor/makefun-bot.ts";
+
+// --- Tunables (lamports, basis points or slots) ------------------------------
+
+// SOL staked on each fresh coin: the guardrail minimum for a round trip.
+const STAKE = LAMPORTS_PER_SOL / 100n; // 0.01 SOL
+// A buy must be at least this big to count as a round trip (guardrail).
+const MIN_BUY = LAMPORTS_PER_SOL / 100n; // 0.01 SOL
+// Buy filter: the coin's very first trade must be at most this big. A bigger
+// first buy means insiders already moved the price before any bot can enter.
+const MAX_FIRST_TRADE = LAMPORTS_PER_SOL; // 1 SOL
+// Decide within this many trades of a coin's life, then never look at it again.
+const DECIDE_WITHIN_TRADES = 40;
+// Runaway guard: pass a coin whose price already ran this far above the
+// price at which it was first seen (basis points).
+const RUNAWAY_BPS = 15000; // +50%
+// Sell: take profit at this multiple of the entry price (basis points).
+const TAKE_PROFIT_BPS = 12000; // +20%
+// Sell: flip every position after this many slots if the profit never came.
+const HOLD_SLOTS = 150;
+// Slippage the harness may take before it refuses a fill. Buys stay bounded;
+// sells are wide open so an exit is never refused for the price moving.
+const BUY_SLIPPAGE_BPS = 2000;
+const SELL_SLIPPAGE_BPS = 10000;
+
+// --- Prices as exact rationals ----------------------------------------------
+
+// A price is virtual quote reserves per virtual token reserve, kept as a
+// fraction so every comparison is exact integer math, never a float.
+type Ratio = { num: bigint; den: bigint };
+
+function ratioOf(quote: bigint, token: bigint): Ratio {
+  return { num: quote, den: token };
+}
+
+// True when a >= b * bps / 10000, i.e. a is at least bps basis points of b.
+function atLeast(a: Ratio, b: Ratio, bps: number): boolean {
+  return a.num * b.den * 10000n >= BigInt(bps) * b.num * a.den;
+}
+
+// --- Per-coin bookkeeping ----------------------------------------------------
+
+type Coin = {
+  mint: string;
+  // SOL of the coin's very first trade, the organic-start filter.
+  firstTrade: bigint | null;
+  // Price at the moment the coin was first seen, the runaway guard's anchor.
+  firstSeen: Ratio | null;
+  trades: number;
+  // True once the coin was bought or passed over for good.
+  done: boolean;
+};
+
+type Position = {
+  mint: string;
+  // Effective entry price from the buy fill: SOL spent per token received.
+  entry: Ratio;
+  buySlot: number;
+};
+
+const coins = new Map<string, Coin>();
+const open = new Map<string, Position>();
+const selling = new Set<string>();
+const buying = new Set<string>();
+
+function coinFor(mint: string): Coin {
+  let c = coins.get(mint);
+  if (c === undefined) {
+    c = { mint, firstTrade: null, firstSeen: null, trades: 0, done: false };
+    coins.set(mint, c);
+  }
+  return c;
+}
+
+// --- Fills: learn entries, clear exits ---------------------------------------
+
+function applyFills(batch: Batch): void {
+  for (const fill of batch.fills) {
+    if (fill.client_id.startsWith("_")) {
+      // A harness close (complete / flatten / writeoff): the position is gone.
+      open.delete(fill.mint);
+      selling.delete(fill.mint);
+      buying.delete(fill.mint);
+      continue;
+    }
+    if (fill.side === "buy") {
+      buying.delete(fill.mint);
+      if (fill.status === "filled" && BigInt(fill.token_amount) > 0n) {
+        const entry = ratioOf(BigInt(fill.quote_lamports), BigInt(fill.token_amount));
+        open.set(fill.mint, { mint: fill.mint, entry, buySlot: fill.decided_slot });
+      }
+    } else {
+      selling.delete(fill.mint);
+      if (fill.status === "filled") open.delete(fill.mint);
+    }
+  }
+}
+
+// --- Exits: take the grind, or flip on schedule ------------------------------
+
+function planExits(state: BotState, batch: Batch): SellInput[] {
+  const out: SellInput[] = [];
+  for (const pos of open.values()) {
+    if (selling.has(pos.mint)) continue;
+    const curve = state.curves.get(pos.mint);
+    if (curve === undefined || curve.complete) continue;
+    const mark = ratioOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+    if (mark.num <= 0n || mark.den <= 0n) continue;
+    const hitTarget = atLeast(mark, pos.entry, TAKE_PROFIT_BPS);
+    const tooOld = batch.slot - pos.buySlot >= HOLD_SLOTS;
+    if (!hitTarget && !tooOld) continue;
+    const held = state.positions.get(pos.mint);
+    if (held === undefined || held.token_amount <= 0n) continue;
+    out.push({
+      side: "sell",
+      mint: pos.mint,
+      token_amount: held.token_amount,
+      max_slippage_bps: SELL_SLIPPAGE_BPS,
+    });
+    selling.add(pos.mint);
+  }
+  return out;
+}
+
+// --- Entries: organic starts only, at the earliest moment the cap allows -----
+
+function planEntries(state: BotState, batch: Batch): BuyInput[] {
+  const { caps } = state.hello;
+  const txFee = state.txFeeLamports();
+  let cash = state.freeCashLamports();
+  let room = caps.max_open_positions - state.committedPositionCount();
+  const out: BuyInput[] = [];
+
+  for (const event of batch.events) {
+    if (out.length >= caps.max_orders_per_batch || room <= 0) break;
+    const c = coinFor(event.mint);
+    if (c.done || buying.has(event.mint) || open.has(event.mint)) continue;
+    const curve = state.curves.get(event.mint);
+    if (curve === undefined || curve.complete) {
+      c.done = true;
+      continue;
+    }
+    if (event.event !== "TradeEvent") continue;
+
+    c.trades += 1;
+    if (c.firstSeen === null) {
+      c.firstSeen = ratioOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+    }
+    if (c.firstTrade === null) {
+      c.firstTrade = BigInt(event.sol_amount);
+      // A giant first buy means the price already jumped on insider flow
+      // before any bot could enter: pass this coin over for good.
+      if (c.firstTrade > MAX_FIRST_TRADE) {
+        c.done = true;
+        continue;
+      }
+    }
+    if (c.trades > DECIDE_WITHIN_TRADES) {
+      c.done = true;
+      continue;
+    }
+    // Runaway guard: if the price already ran far above where the coin was
+    // first seen, the move is over — never chase it.
+    const now = ratioOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+    if (c.firstSeen !== null && atLeast(now, c.firstSeen, RUNAWAY_BPS)) {
+      c.done = true;
+      continue;
+    }
+
+    const cap = state.maxBuyLamports(event.mint);
+    if (cap < MIN_BUY) continue;
+    const amount = cap < STAKE ? cap : STAKE;
+    if (cash < amount + txFee) {
+      // Short on free cash right now: leave the coin undecided instead of
+      // passing it for good. Cash frees up as positions close, and the coin
+      // is still inside its 40-trade decision window, so a later batch can
+      // take it.
+      continue;
+    }
+    c.done = true;
+    out.push({
+      side: "buy",
+      mint: event.mint,
+      quote_lamports: amount,
+      max_slippage_bps: BUY_SLIPPAGE_BPS,
+    });
+    buying.add(event.mint);
+    cash -= amount + txFee;
+    room -= 1;
+  }
+  return out;
+}
+
+// --- Wire loop ---------------------------------------------------------------
+
+await runBot({
+  onBatch(state: BotState, batch: Batch) {
+    applyFills(batch);
+    const orders = [...planExits(state, batch), ...planEntries(state, batch)];
+    return orders.slice(0, state.hello.caps.max_orders_per_batch);
+  },
+});
