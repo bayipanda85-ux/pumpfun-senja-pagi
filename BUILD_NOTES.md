@@ -15,7 +15,7 @@ proven approach, rewritten in this session for this instance's kit.
   moved the price before any bot can enter).
 - Passes a coin whose price already ran 50% above where it was first seen —
   the move is over, never chase it.
-- Sells on a +20% take-profit, or after holding 150 slots if the profit
+- Sells on a +20% take-profit, or after holding 120 slots if the profit
   never comes. No stop-loss, no trailing stop: backtests showed both cost
   more than they save on this data.
 - Every decision is exact integer math on the reserves the harness reports.
@@ -31,6 +31,12 @@ proven approach, rewritten in this session for this instance's kit.
 | base | organic start, TP +20%, hold 150 slots | -0.0534 |
 | tp15 | same, TP +15% | -0.0596 |
 | tp25 | same, TP +25% | -0.0683 |
+| hold120 | base, hold 120 slots | -0.0506 |
+| decide30 | base, decide within 30 trades | -0.0534 (no change) |
+| first-buy filter | base + first trade must be a buy | -0.0534 (never fires on dev; guard for the live final window) |
+
+Final entry: rewritten main.ts (renamed helpers, reworked comments) + first-buy
+filter + hold 120 slots. Dev -0.0506 SOL.
 
 The 2-slot order latency is what kills momentum chasing: the spike that
 makes a coin buyable is already over by the time a fill lands. The dev
@@ -41,12 +47,11 @@ dev-overfit number.
 
 ## Grade results (base, this instance's kit)
 
-- Dev: net PnL -0.053352625 SOL (return -0.53%, 90% interval -0.114 ..
-  +0.0005 SOL), 484 fills / 242 coins, 242 round trips, win rate 29.8%,
-  max drawdown 0.006480813 (0.65%), fees 0.0605 SOL curve + 0.0518 SOL tx.
+- Dev: net PnL -0.050638185 SOL (return -0.51%, 90% interval -0.111 ..
+  +0.0029 SOL), 484 fills / 242 coins, 242 round trips, win rate 30.2%,
+  max drawdown 0.006290708 (0.63%), fees 0.0605 SOL curve + 0.0521 SOL tx.
   Guardrails met (242 koin ≥ 0.01 SOL round trip, drawdown ok).
-  action_log_sha256 2cf746e10afafdd29788d7d3045816cede89553d1d111ccc77b423bf595c2661
-  result_sha256 469d1ac0cf80b97babaed88a877bd1fe9283e18c81bea171217cfe8f058cf87e
+  action_log_sha256 9cf402cafa895457ee7b8d8c1c7f962047c381075a0c1979733a2aab1c6c21f2
 - L1 regrade reproduced byte for byte.
 
 ## Files
